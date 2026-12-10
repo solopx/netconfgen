@@ -1,6 +1,10 @@
 sysname {{ hostname }}
 {% if snmp_community %}
 snmp-agent community read {{ snmp_community }}
+snmp-agent sys-info version v2c v3
+{% endif %}
+{% if vlans | selectattr('helper_addresses') | list %}
+dhcp enable
 {% endif %}
 {% if dns_server %}
 dns server {{ dns_server }}
@@ -15,7 +19,7 @@ info-center loghost {{ syslog_server }}
 {# VLAN Configuration #}
 {% for vlan in vlans %}
 vlan {{ vlan.id }}
-  name "{{ vlan.name }}"
+  name {{ vlan.name }}
 !
 {% if (vlan.ip_address and vlan.prefix_length) or vlan.no_ip_address %}
 interface Vlan-interface{{ vlan.id }}
@@ -26,9 +30,12 @@ interface Vlan-interface{{ vlan.id }}
   undo ip address
 {% else %}
   ip address {{ vlan.ip_address }} {{ vlan.prefix_length | ip_prefix_to_netmask }}
+{% if vlan.helper_addresses %}
+  dhcp select relay
 {% for helper in vlan.helper_addresses %}
-  ip helper-address {{ helper }}
+  dhcp relay server-address {{ helper }}
 {% endfor %}
+{% endif %}
 {% endif %}
 {% if vlan.shutdown %}
   shutdown
@@ -41,11 +48,7 @@ interface Vlan-interface{{ vlan.id }}
 
 {# Physical Interface Configuration #}
 {% for interface in interfaces %}
-{% if interface.name is interface_range %}
-interface range {{ interface.name }}
-{% else %}
-interface {{ interface.name }}
-{% endif %}
+{{ interface.name | comware_interface }}
   port link-mode bridge
 {% if interface.description is defined and interface.description %}
   description {{ interface.description }}

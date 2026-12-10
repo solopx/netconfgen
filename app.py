@@ -60,6 +60,27 @@ def is_interface_range(name):
 
 config_env.tests["interface_range"] = is_interface_range
 
+COMWARE_RANGE_TOKEN_RE = re.compile(r"(.*/)(\d+)-(\d+)$")
+
+
+def comware_interface(name):
+    normalized = re.sub(r"\s*-\s*", "-", (name or "").replace(",", " ")).split()
+    tokens = []
+    has_range = len(normalized) > 1
+    for token in normalized:
+        match = COMWARE_RANGE_TOKEN_RE.match(token)
+        if match:
+            prefix, first, last = match.groups()
+            tokens.append(f"{prefix}{first} to {prefix}{last}")
+            has_range = True
+        else:
+            tokens.append(token)
+    keyword = "interface range" if has_range else "interface"
+    return f"{keyword} {' '.join(tokens)}"
+
+
+config_env.filters["comware_interface"] = comware_interface
+
 
 def is_valid_ip(ip):
     try:
