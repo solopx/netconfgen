@@ -63,6 +63,9 @@ logs/
 *.db
 *.sqlite3
 
+# Tests
+tests/
+
 # Temporary files
 *.tmp
 *.temp
