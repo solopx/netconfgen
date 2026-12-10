@@ -2,14 +2,14 @@ hostname {{ hostname }}
 {% if snmp_community %}
 snmp-server community {{ snmp_community }} RO
 {% endif %}
+{% if dns_server %}
+ip name-server {{ dns_server }}
+{% endif %}
 {% if ntp_server %}
 ntp server {{ ntp_server }}
 {% endif %}
 {% if syslog_server %}
 logging host {{ syslog_server }}
-{% endif %}
-{% if dns_server %}
-ip name-server {{ dns_server }}
 {% endif %}
 
 {# VLAN and SVI Configuration #}
@@ -17,13 +17,15 @@ ip name-server {{ dns_server }}
 vlan {{ vlan.id }}
   name {{ vlan.name }}
 !
-{% if vlan.ip_address and vlan.prefix_length %}
+{% if (vlan.ip_address and vlan.prefix_length) or vlan.no_ip_address %}
 interface Vlan{{ vlan.id }}
 {% if vlan.description %}
   description {{ vlan.description }}
 {% endif %}
+{% if vlan.no_ip_address %}
+  no ip address
+{% else %}
   ip address {{ vlan.ip_address }} {{ vlan.prefix_length | ip_prefix_to_netmask }}
-{% if vlan.helper_addresses %}
 {% for helper in vlan.helper_addresses %}
   ip helper-address {{ helper }}
 {% endfor %}
@@ -39,7 +41,7 @@ interface Vlan{{ vlan.id }}
 
 {# Physical Interface Configuration #}
 {% for interface in interfaces %}
-{% if '-' in interface.name %}
+{% if interface.name is interface_range %}
 interface range {{ interface.name }}
 {% else %}
 interface {{ interface.name }}
@@ -51,7 +53,9 @@ interface {{ interface.name }}
   switchport mode {{ interface.mode }}
 {% endif %}
 {% if interface.mode == 'access' %}
+{% if interface.access_vlan %}
   switchport access vlan {{ interface.access_vlan }}
+{% endif %}
 {% if interface.voice_vlan is defined and interface.voice_vlan %}
   switchport voice vlan {{ interface.voice_vlan }}
 {% endif %}

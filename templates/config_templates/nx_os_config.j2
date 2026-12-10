@@ -2,14 +2,14 @@ hostname {{ hostname }}
 {% if snmp_community %}
 snmp-server community {{ snmp_community }} ro
 {% endif %}
+{% if dns_server %}
+ip name-server {{ dns_server }}
+{% endif %}
 {% if ntp_server %}
 ntp server {{ ntp_server }}
 {% endif %}
 {% if syslog_server %}
 logging server {{ syslog_server }}
-{% endif %}
-{% if dns_server %}
-ip name-server {{ dns_server }}
 {% endif %}
 
 {# Global VLAN Declaration #}
@@ -22,13 +22,15 @@ vlan {% for vlan in vlans %}{{ vlan.id }}{% if not loop.last %},{% endif %}{% en
 vlan {{ vlan.id }}
   name {{ vlan.name }}
 !
-{% if vlan.ip_address and vlan.prefix_length %}
+{% if (vlan.ip_address and vlan.prefix_length) or vlan.no_ip_address %}
 interface Vlan{{ vlan.id }}
 {% if vlan.description %}
   description {{ vlan.description }}
 {% endif %}
+{% if vlan.no_ip_address %}
+  no ip address
+{% else %}
   ip address {{ vlan.ip_address }}/{{ vlan.prefix_length }}
-{% if vlan.helper_addresses %}
 {% for helper in vlan.helper_addresses %}
   ip dhcp relay address {{ helper }}
 {% endfor %}
@@ -53,7 +55,9 @@ interface {{ interface.name }}
   switchport mode {{ interface.mode }}
 {% endif %}
 {% if interface.mode == 'access' %}
+{% if interface.access_vlan %}
   switchport access vlan {{ interface.access_vlan }}
+{% endif %}
 {% if interface.voice_vlan is defined and interface.voice_vlan %}
   switchport voice vlan {{ interface.voice_vlan }}
 {% endif %}

@@ -3,6 +3,12 @@
 {% block title %}{{ "Edit ACL" if edit_mode else "Add ACL" }} - Network Configuration Generator{% endblock %}
 
 {% block content %}
+<style>
+    #entries-table .form-select-sm {
+        padding-right: 1.75rem;
+        background-position: right 0.5rem center;
+    }
+</style>
 <div class="row justify-content-center">
     <div class="col-lg-11">
         <div class="card">
@@ -19,21 +25,21 @@
                         <div class="col-md-4">
                             <label for="acl_name" class="form-label">Name / Number <span class="text-danger">*</span></label>
                             <input type="text" class="form-control" id="acl_name" name="name"
-                                value="{{ acl.name if edit_mode else '' }}"
+                                value="{{ acl.name if acl else '' }}"
                                 placeholder="e.g., BLOCK_INTERNET or 2001" required>
-                            <div class="form-text">HPE Comware: use number (basic 2000-2999, advanced 3000-3999).</div>
+                            <div class="form-text">HPE Comware: use number (basic 2000-2999, advanced 3000-3999).<br>Cisco: std 1-99/1300-1999, ext 100-199/2000-2699.</div>
                         </div>
                         <div class="col-md-3">
                             <label for="acl_type" class="form-label">Type <span class="text-danger">*</span></label>
                             <select class="form-select" id="acl_type" name="type" onchange="toggleAclType()">
-                                <option value="standard" {{ 'selected' if edit_mode and acl.type == 'standard' else '' }}>Standard</option>
-                                <option value="extended" {{ 'selected' if edit_mode and acl.type == 'extended' else '' }}>Extended</option>
+                                <option value="standard" {{ 'selected' if acl and acl.type == 'standard' else '' }}>Standard</option>
+                                <option value="extended" {{ 'selected' if acl and acl.type == 'extended' else '' }}>Extended</option>
                             </select>
                         </div>
                         <div class="col-md-5">
                             <label for="acl_description" class="form-label">Description</label>
                             <input type="text" class="form-control" id="acl_description" name="description"
-                                value="{{ acl.description if edit_mode and acl.description else '' }}"
+                                value="{{ acl.description if acl and acl.description else '' }}"
                                 placeholder="e.g., Block internet access">
                         </div>
                     </div>
@@ -42,14 +48,14 @@
                         <div class="col-md-5">
                             <label for="apply_interface" class="form-label">Apply to Interface <small class="text-muted">(HPE Comware only)</small></label>
                             <input type="text" class="form-control" id="apply_interface" name="apply_interface"
-                                value="{{ acl.apply_interface if edit_mode and acl.apply_interface else '' }}"
+                                value="{{ acl.apply_interface if acl and acl.apply_interface else '' }}"
                                 placeholder="e.g., GigabitEthernet1/0/1">
                         </div>
                         <div class="col-md-3">
                             <label for="apply_direction" class="form-label">Direction</label>
                             <select class="form-select" id="apply_direction" name="apply_direction">
-                                <option value="inbound" {{ 'selected' if edit_mode and acl.apply_direction == 'inbound' else '' }}>Inbound</option>
-                                <option value="outbound" {{ 'selected' if edit_mode and acl.apply_direction == 'outbound' else '' }}>Outbound</option>
+                                <option value="inbound" {{ 'selected' if acl and acl.apply_direction == 'inbound' else '' }}>Inbound</option>
+                                <option value="outbound" {{ 'selected' if acl and acl.apply_direction == 'outbound' else '' }}>Outbound</option>
                             </select>
                         </div>
                     </div>
@@ -62,12 +68,12 @@
                             <thead class="table-secondary">
                                 <tr>
                                     <th style="width:70px">Seq</th>
-                                    <th style="width:90px">Action</th>
-                                    <th class="acl-extended-col" style="width:90px">Protocol</th>
-                                    <th style="width:100px">Src Type</th>
+                                    <th style="width:100px">Action</th>
+                                    <th class="acl-extended-col" style="width:95px">Protocol</th>
+                                    <th style="width:115px">Src Type</th>
                                     <th>Source IP</th>
                                     <th style="width:60px">Prefix</th>
-                                    <th class="acl-extended-col" style="width:100px">Dst Type</th>
+                                    <th class="acl-extended-col" style="width:115px">Dst Type</th>
                                     <th class="acl-extended-col">Dest IP</th>
                                     <th class="acl-extended-col" style="width:60px">Prefix</th>
                                     <th>Remark</th>
@@ -75,7 +81,7 @@
                                 </tr>
                             </thead>
                             <tbody id="entries-body">
-                                {% if acl is defined and acl.entries %}
+                                {% if acl and acl.entries %}
                                 {% for entry in acl.entries %}
                                 {% set i = loop.index0 %}
                                 <tr>
@@ -121,7 +127,7 @@
                         </table>
                     </div>
 
-                    <button type="button" class="btn btn-sm btn-outline-secondary mb-3" onclick="addAclEntry()">
+                    <button type="button" class="btn btn-sm btn-light mb-3" onclick="addAclEntry()">
                         <i class="fas fa-plus me-1"></i>Add Entry
                     </button>
 

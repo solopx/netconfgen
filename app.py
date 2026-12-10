@@ -2,6 +2,7 @@ import copy
 import secrets
 import logging
 import ipaddress
+import re
 from flask import (
     Flask,
     render_template,
@@ -50,9 +51,19 @@ config_env.filters["ip_prefix_to_netmask"] = ip_prefix_to_netmask
 config_env.filters["ip_prefix_to_wildcard"] = ip_prefix_to_wildcard
 
 
+INTERFACE_RANGE_RE = re.compile(r"\d+\s*-\s*\d+$")
+
+
+def is_interface_range(name):
+    return bool(INTERFACE_RANGE_RE.search(name or ""))
+
+
+config_env.tests["interface_range"] = is_interface_range
+
+
 def is_valid_ip(ip):
     try:
-        ipaddress.ip_address(ip)
+        ipaddress.IPv4Address(ip)
         return True
     except ValueError:
         return False
@@ -85,11 +96,18 @@ def is_safe_text(text):
     return all(ord(c) >= 32 for c in text)
 
 
+DEVICE_HOSTNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+
+
+def is_valid_device_hostname(hostname):
+    return bool(DEVICE_HOSTNAME_RE.fullmatch(hostname or ""))
+
+
 def is_valid_prefix(prefix):
     try:
         prefix = int(prefix)
         return 0 <= prefix <= 32
-    except ValueError:
+    except (TypeError, ValueError):
         return False
 
 
@@ -97,7 +115,7 @@ def is_valid_vlan_id(vlan_id):
     try:
         vlan_id = int(vlan_id)
         return 1 <= vlan_id <= 4094
-    except ValueError:
+    except (TypeError, ValueError):
         return False
 
 
@@ -145,7 +163,7 @@ acls_data = []
 config_data = {
     "hostname": "Device-Hostname",
     "snmp_community": "public",
-    "ntp_server": "ntp.org",
+    "ntp_server": "",
     "syslog_server": "",
     "dns_server": "8.8.8.8",
     "default_route": {"gateway": ""},
@@ -165,68 +183,80 @@ def index():
     )
 
 
+def _flash_errors(errors):
+    for error in errors:
+        flash(error, "error")
+
+
+def _read_vlan_form(form):
+    return {
+        "id": form.get("vlan_id", "").strip(),
+        "name": form.get("vlan_name", "").strip(),
+        "ip_address": form.get("ip_address", "").strip(),
+        "prefix_length": form.get("prefix_length", "").strip(),
+        "description": form.get("description", "").strip(),
+        "helper_addresses": [
+            h.strip() for h in form.get("helper_addresses", "").split(",") if h.strip()
+        ],
+        "no_ip_address": "no_ip_address" in form,
+        "shutdown": "shutdown" in form,
+    }
+
+
+def _validate_vlan(raw, current_id=None):
+    errors = []
+    if not is_valid_vlan_id(raw["id"]):
+        errors.append("Invalid VLAN ID. Must be between 1-4094.")
+    elif int(raw["id"]) != current_id and any(v["id"] == int(raw["id"]) for v in vlans_data):
+        errors.append("VLAN ID already exists.")
+    if not raw["name"]:
+        errors.append("VLAN name is required.")
+    elif not is_safe_text(raw["name"]):
+        errors.append("VLAN name cannot contain control characters.")
+    if raw["description"] and not is_safe_text(raw["description"]):
+        errors.append("Description cannot contain control characters.")
+    if raw["ip_address"] and not is_valid_ip(raw["ip_address"]):
+        errors.append("Invalid IP address.")
+    if raw["prefix_length"] and not is_valid_prefix(raw["prefix_length"]):
+        errors.append("Invalid prefix length. Must be between 0-32.")
+    if bool(raw["ip_address"]) != bool(raw["prefix_length"]):
+        errors.append("Both IP address and prefix length are required.")
+    if raw["no_ip_address"] and (raw["ip_address"] or raw["prefix_length"]):
+        errors.append("Choose either an IP address or 'No IP Address', not both.")
+    if raw["no_ip_address"] and raw["helper_addresses"]:
+        errors.append("DHCP helper addresses require an IP address on the VLAN interface.")
+    return errors
+
+
+def _build_vlan(raw):
+    valid_helpers = [h for h in raw["helper_addresses"] if is_valid_ip(h)]
+    invalid_helpers = [h for h in raw["helper_addresses"] if not is_valid_ip(h)]
+    if invalid_helpers:
+        flash(f"Invalid helper address(es) ignored: {', '.join(invalid_helpers)}", "warning")
+    return {
+        "id": int(raw["id"]),
+        "name": raw["name"],
+        "ip_address": raw["ip_address"] or None,
+        "prefix_length": int(raw["prefix_length"]) if raw["prefix_length"] else None,
+        "no_ip_address": raw["no_ip_address"],
+        "description": raw["description"] or None,
+        "helper_addresses": valid_helpers,
+        "shutdown": raw["shutdown"],
+    }
+
+
 @app.route("/add_vlan", methods=["GET", "POST"])
 def add_vlan():
     if request.method == "POST":
-        vlan_id = request.form.get("vlan_id", "").strip()
-        vlan_name = request.form.get("vlan_name", "").strip()
-        ip_address = request.form.get("ip_address", "").strip()
-        prefix_length = request.form.get("prefix_length", "").strip()
-        description = request.form.get("description", "").strip()
-        helper_addresses = request.form.get("helper_addresses", "").strip()
-        no_ip_address = "no_ip_address" in request.form
-        shutdown = "shutdown" in request.form
-
-        errors = []
-        if not vlan_id or not is_valid_vlan_id(vlan_id):
-            errors.append("Invalid VLAN ID. Must be between 1-4094.")
-        if not vlan_name:
-            errors.append("VLAN name is required.")
-        elif not is_safe_text(vlan_name):
-            errors.append("VLAN name cannot contain control characters.")
-        if description and not is_safe_text(description):
-            errors.append("Description cannot contain control characters.")
-        if ip_address and not is_valid_ip(ip_address):
-            errors.append("Invalid IP address.")
-        if prefix_length and not is_valid_prefix(prefix_length):
-            errors.append("Invalid prefix length. Must be between 0-32.")
-        if (ip_address and not prefix_length) or (prefix_length and not ip_address):
-            errors.append("Both IP address and prefix length are required.")
-        if vlan_id and any(v["id"] == int(vlan_id) for v in vlans_data):
-            errors.append("VLAN ID already exists.")
-
+        raw = _read_vlan_form(request.form)
+        errors = _validate_vlan(raw)
         if errors:
-            for error in errors:
-                flash(error, "error")
-            return render_template("vlan_form.html")
+            _flash_errors(errors)
+            return render_template("vlan_form.html", vlan=raw)
 
-        helper_list = []
-        invalid_helpers = []
-        if helper_addresses:
-            for helper in helper_addresses.split(","):
-                helper = helper.strip()
-                if not helper:
-                    continue
-                if is_valid_ip(helper):
-                    helper_list.append(helper)
-                else:
-                    invalid_helpers.append(helper)
-        if invalid_helpers:
-            flash(f"Invalid helper address(es) ignored: {', '.join(invalid_helpers)}", "warning")
-
-        vlan_data = {
-            "id": int(vlan_id),
-            "name": vlan_name,
-            "ip_address": ip_address if ip_address else None,
-            "prefix_length": int(prefix_length) if prefix_length else None,
-            "no_ip_address": no_ip_address,
-            "description": description if description else None,
-            "helper_addresses": helper_list,
-            "shutdown": shutdown,
-        }
-
+        vlan_data = _build_vlan(raw)
         vlans_data.append(vlan_data)
-        flash(f"VLAN {vlan_id} added successfully!", "success")
+        flash(f"VLAN {vlan_data['id']} added successfully!", "success")
         return redirect(url_for("index"))
 
     return render_template("vlan_form.html")
@@ -240,66 +270,14 @@ def edit_vlan(vlan_id):
         return redirect(url_for("index"))
 
     if request.method == "POST":
-        raw_vlan_id = request.form.get("vlan_id", "").strip()
-        vlan_name = request.form.get("vlan_name", "").strip()
-        ip_address = request.form.get("ip_address", "").strip()
-        prefix_length = request.form.get("prefix_length", "").strip()
-        description = request.form.get("description", "").strip()
-        helper_addresses = request.form.get("helper_addresses", "").strip()
-        no_ip_address = "no_ip_address" in request.form
-        shutdown = "shutdown" in request.form
-
-        errors = []
-        if not raw_vlan_id or not is_valid_vlan_id(raw_vlan_id):
-            errors.append("Invalid VLAN ID. Must be between 1-4094.")
-        elif int(raw_vlan_id) != vlan_id and any(v["id"] == int(raw_vlan_id) for v in vlans_data):
-            errors.append("VLAN ID already exists.")
-        if not vlan_name:
-            errors.append("VLAN name is required.")
-        elif not is_safe_text(vlan_name):
-            errors.append("VLAN name cannot contain control characters.")
-        if description and not is_safe_text(description):
-            errors.append("Description cannot contain control characters.")
-        if ip_address and not is_valid_ip(ip_address):
-            errors.append("Invalid IP address.")
-        if prefix_length and not is_valid_prefix(prefix_length):
-            errors.append("Invalid prefix length. Must be between 0-32.")
-        if (ip_address and not prefix_length) or (prefix_length and not ip_address):
-            errors.append("Both IP address and prefix length are required.")
-
+        raw = _read_vlan_form(request.form)
+        errors = _validate_vlan(raw, current_id=vlan_id)
         if errors:
-            for error in errors:
-                flash(error, "error")
-            return render_template("vlan_form.html", vlan=vlan, edit_mode=True)
+            _flash_errors(errors)
+            return render_template("vlan_form.html", vlan=raw, edit_mode=True)
 
-        helper_list = []
-        invalid_helpers = []
-        if helper_addresses:
-            for helper in helper_addresses.split(","):
-                helper = helper.strip()
-                if not helper:
-                    continue
-                if is_valid_ip(helper):
-                    helper_list.append(helper)
-                else:
-                    invalid_helpers.append(helper)
-        if invalid_helpers:
-            flash(f"Invalid helper address(es) ignored: {', '.join(invalid_helpers)}", "warning")
-
-        vlan.update(
-            {
-                "id": int(raw_vlan_id),
-                "name": vlan_name,
-                "ip_address": ip_address if ip_address else None,
-                "prefix_length": int(prefix_length) if prefix_length else None,
-                "no_ip_address": no_ip_address,
-                "description": description if description else None,
-                "helper_addresses": helper_list,
-                "shutdown": shutdown,
-            }
-        )
-
-        flash(f"VLAN {vlan_id} updated successfully!", "success")
+        vlan.update(_build_vlan(raw))
+        flash(f"VLAN {vlan['id']} updated successfully!", "success")
         return redirect(url_for("index"))
 
     return render_template("vlan_form.html", vlan=vlan, edit_mode=True)
@@ -307,96 +285,107 @@ def edit_vlan(vlan_id):
 
 @app.route("/delete_vlan/<int:vlan_id>")
 def delete_vlan(vlan_id):
-    vlans_data[:] = [v for v in vlans_data if v["id"] != vlan_id]
-    flash(f"VLAN {vlan_id} deleted successfully!", "success")
+    vlan = next((v for v in vlans_data if v["id"] == vlan_id), None)
+    if vlan:
+        vlans_data.remove(vlan)
+        flash(f"VLAN {vlan_id} deleted successfully!", "success")
+    else:
+        flash("VLAN not found.", "error")
     return redirect(url_for("index"))
+
+
+def _read_interface_form(form, name_field):
+    is_aos_cx = "is_aos_cx" in form
+    return {
+        "name": form.get(name_field, "").strip(),
+        "is_aos_cx": is_aos_cx,
+        "aos_cx_type": form.get("aos_cx_type", "non-routed") if is_aos_cx else None,
+        "ip_address": form.get("ip_address", "").strip() if is_aos_cx else "",
+        "prefix_length": form.get("prefix_length", "").strip() if is_aos_cx else "",
+        "mode": form.get("mode", "").strip(),
+        "description": form.get("description", "").strip(),
+        "access_vlan": form.get("access_vlan", "").strip(),
+        "voice_vlan": form.get("voice_vlan", "").strip(),
+        "allowed_vlans": form.get("allowed_vlans", "").strip(),
+        "portfast": "portfast" in form,
+        "bpduguard": "bpduguard" in form,
+        "shutdown": "shutdown" in form,
+    }
+
+
+def _validate_interface(raw, current_name=None):
+    errors = []
+    name = raw["name"]
+    mode = raw["mode"]
+    is_aos_cx = raw["is_aos_cx"]
+
+    if not name:
+        errors.append("Interface name is required.")
+    elif not is_safe_text(name):
+        errors.append("Interface name cannot contain control characters.")
+    elif name != current_name and any(i["name"] == name for i in interfaces_data):
+        errors.append("Interface name already exists.")
+    if raw["description"] and not is_safe_text(raw["description"]):
+        errors.append("Description cannot contain control characters.")
+
+    if not is_aos_cx:
+        if mode not in ["access", "trunk"]:
+            errors.append("Mode must be 'access' or 'trunk'.")
+    elif mode and mode not in ["access", "trunk"]:
+        errors.append("Mode must be 'access', 'trunk' or empty.")
+
+    if (not is_aos_cx or mode == "access") and raw["access_vlan"] and not is_valid_vlan_id(raw["access_vlan"]):
+        errors.append("Invalid access VLAN ID.")
+    if raw["voice_vlan"] and not is_valid_vlan_id(raw["voice_vlan"]):
+        errors.append("Invalid voice VLAN ID.")
+    if (not is_aos_cx or mode == "trunk") and raw["allowed_vlans"] and not is_valid_vlan_list(raw["allowed_vlans"]):
+        errors.append("Invalid allowed VLANs format.")
+
+    if is_aos_cx:
+        if raw["aos_cx_type"] not in ["routed", "non-routed"]:
+            errors.append("AOS-CX interface type must be 'routed' or 'non-routed'.")
+        if raw["aos_cx_type"] == "routed":
+            if not raw["ip_address"]:
+                errors.append("IP address is required for AOS-CX routed interface.")
+            if not raw["prefix_length"]:
+                errors.append("Prefix length is required for AOS-CX routed interface.")
+        if raw["ip_address"] and not is_valid_ip(raw["ip_address"]):
+            errors.append("Invalid AOS-CX IP address.")
+        if raw["prefix_length"] and not is_valid_prefix(raw["prefix_length"]):
+            errors.append("Invalid AOS-CX prefix length. Must be between 0-32.")
+    return errors
+
+
+def _build_interface(raw):
+    is_aos_cx = raw["is_aos_cx"]
+    return {
+        "name": raw["name"],
+        "is_aos_cx": is_aos_cx,
+        "aos_cx_type": raw["aos_cx_type"] if is_aos_cx else None,
+        "ip_address": raw["ip_address"] if is_aos_cx else None,
+        "prefix_length": int(raw["prefix_length"]) if is_aos_cx and raw["prefix_length"] else None,
+        "mode": raw["mode"] or None,
+        "description": raw["description"] or None,
+        "access_vlan": int(raw["access_vlan"]) if raw["access_vlan"] else None,
+        "voice_vlan": int(raw["voice_vlan"]) if raw["voice_vlan"] else None,
+        "allowed_vlans": raw["allowed_vlans"] or None,
+        "portfast": raw["portfast"],
+        "bpduguard": raw["bpduguard"],
+        "shutdown": raw["shutdown"],
+    }
 
 
 @app.route("/add_interface", methods=["GET", "POST"])
 def add_interface():
     if request.method == "POST":
-        interface_name = request.form.get("interface_name", "").strip()
-        is_aos_cx = "is_aos_cx" in request.form
-        mode = request.form.get("mode", "").strip()
-        description = request.form.get("description", "").strip()
-        access_vlan = request.form.get("access_vlan", "").strip()
-        voice_vlan = request.form.get("voice_vlan", "").strip()
-        allowed_vlans = request.form.get("allowed_vlans", "").strip()
-        portfast = "portfast" in request.form
-        bpduguard = "bpduguard" in request.form
-        shutdown = "shutdown" in request.form
-
-        errors = []
-        if not interface_name:
-            errors.append("Interface name is required.")
-        elif not is_safe_text(interface_name):
-            errors.append("Interface name cannot contain control characters.")
-        if description and not is_safe_text(description):
-            errors.append("Description cannot contain control characters.")
-
-        if not is_aos_cx:
-            if not mode or mode not in ["access", "trunk"]:
-                errors.append("Mode must be 'access' or 'trunk'.")
-
-        if (
-            (not is_aos_cx or mode == "access")
-            and access_vlan
-            and not is_valid_vlan_id(access_vlan)
-        ):
-            errors.append("Invalid access VLAN ID.")
-        if voice_vlan and not is_valid_vlan_id(voice_vlan):
-            errors.append("Invalid voice VLAN ID.")
-        if (
-            (not is_aos_cx or mode == "trunk")
-            and allowed_vlans
-            and not is_valid_vlan_list(allowed_vlans)
-        ):
-            errors.append("Invalid allowed VLANs format.")
-
-        if is_aos_cx:
-            aos_cx_type = request.form.get("aos_cx_type", "non-routed")
-            ip_address = request.form.get("ip_address", "").strip()
-            ip_prefix = request.form.get("prefix_length", "").strip()
-            if aos_cx_type == "routed":
-                if not ip_address:
-                    errors.append("IP address is required for AOS-CX routed interface.")
-                elif not is_valid_ip(ip_address):
-                    errors.append("Invalid AOS-CX IP address.")
-                if not ip_prefix:
-                    errors.append("Prefix length is required for AOS-CX routed interface.")
-
-        if interface_name and any(i["name"] == interface_name for i in interfaces_data):
-            errors.append("Interface name already exists.")
-
+        raw = _read_interface_form(request.form, "interface_name")
+        errors = _validate_interface(raw)
         if errors:
-            for error in errors:
-                flash(error, "error")
-            return render_template("interface_form.html", vlans=vlans_data)
+            _flash_errors(errors)
+            return render_template("interface_form.html", interface=raw, vlans=vlans_data)
 
-        interface_data = {
-            "name": interface_name,
-            "is_aos_cx": is_aos_cx,
-            "aos_cx_type": request.form.get("aos_cx_type", "non-routed")
-            if is_aos_cx
-            else None,
-            "ip_address": request.form.get("ip_address", "").strip()
-            if is_aos_cx
-            else None,
-            "prefix_length": int(request.form.get("prefix_length", ""))
-            if is_aos_cx and request.form.get("prefix_length")
-            else None,
-            "mode": mode if mode else None,
-            "description": description if description else None,
-            "access_vlan": int(access_vlan) if access_vlan else None,
-            "voice_vlan": int(voice_vlan) if voice_vlan else None,
-            "allowed_vlans": allowed_vlans if allowed_vlans else None,
-            "portfast": portfast,
-            "bpduguard": bpduguard,
-            "shutdown": shutdown,
-        }
-
-        interfaces_data.append(interface_data)
-        flash(f"Interface {interface_name} added successfully!", "success")
+        interfaces_data.append(_build_interface(raw))
+        flash(f"Interface {raw['name']} added successfully!", "success")
         return redirect(url_for("index"))
 
     return render_template("interface_form.html", vlans=vlans_data)
@@ -410,91 +399,19 @@ def edit_interface(interface_name):
         return redirect(url_for("index"))
 
     if request.method == "POST":
-        new_name = request.form.get("name", "").strip()
-        is_aos_cx = "is_aos_cx" in request.form
-        mode = request.form.get("mode", "").strip()
-        description = request.form.get("description", "").strip()
-        access_vlan = request.form.get("access_vlan", "").strip()
-        voice_vlan = request.form.get("voice_vlan", "").strip()
-        allowed_vlans = request.form.get("allowed_vlans", "").strip()
-        portfast = "portfast" in request.form
-        bpduguard = "bpduguard" in request.form
-        shutdown = "shutdown" in request.form
-
-        errors = []
-        if not is_aos_cx:
-            if not mode or mode not in ["access", "trunk"]:
-                errors.append("Mode must be 'access' or 'trunk'.")
-
-        if not new_name:
-            errors.append("Interface name is required.")
-        elif not is_safe_text(new_name):
-            errors.append("Interface name cannot contain control characters.")
-        if description and not is_safe_text(description):
-            errors.append("Description cannot contain control characters.")
-
-        if is_aos_cx:
-            edit_aos_cx_type = request.form.get("aos_cx_type", "non-routed")
-            edit_ip_address = request.form.get("ip_address", "").strip()
-            edit_ip_prefix = request.form.get("prefix_length", "").strip()
-            if edit_aos_cx_type == "routed":
-                if not edit_ip_address:
-                    errors.append("IP address is required for AOS-CX routed interface.")
-                elif not is_valid_ip(edit_ip_address):
-                    errors.append("Invalid AOS-CX IP address.")
-                if not edit_ip_prefix:
-                    errors.append("Prefix length is required for AOS-CX routed interface.")
-
-        if (
-            (not is_aos_cx or mode == "access")
-            and access_vlan
-            and not is_valid_vlan_id(access_vlan)
-        ):
-            errors.append("Invalid access VLAN ID.")
-        if voice_vlan and not is_valid_vlan_id(voice_vlan):
-            errors.append("Invalid voice VLAN ID.")
-        if (
-            (not is_aos_cx or mode == "trunk")
-            and allowed_vlans
-            and not is_valid_vlan_list(allowed_vlans)
-        ):
-            errors.append("Invalid allowed VLANs format.")
-
+        raw = _read_interface_form(request.form, "name")
+        errors = _validate_interface(raw, current_name=interface_name)
         if errors:
-            for error in errors:
-                flash(error, "error")
+            _flash_errors(errors)
             return render_template(
                 "interface_form.html",
-                interface=interface,
+                interface=raw,
                 vlans=vlans_data,
                 edit_mode=True,
             )
 
-        interface.update(
-            {
-                "is_aos_cx": is_aos_cx,
-                "aos_cx_type": request.form.get("aos_cx_type", "non-routed")
-                if is_aos_cx
-                else None,
-                "ip_address": request.form.get("ip_address", "").strip()
-                if is_aos_cx
-                else None,
-                "prefix_length": int(request.form.get("prefix_length", ""))
-                if is_aos_cx and request.form.get("prefix_length")
-                else None,
-                "name": new_name,
-                "mode": mode if mode else None,
-                "description": description if description else None,
-                "access_vlan": int(access_vlan) if access_vlan else None,
-                "voice_vlan": int(voice_vlan) if voice_vlan else None,
-                "allowed_vlans": allowed_vlans if allowed_vlans else None,
-                "portfast": portfast,
-                "bpduguard": bpduguard,
-                "shutdown": shutdown,
-            }
-        )
-
-        flash(f"Interface {interface_name} updated successfully!", "success")
+        interface.update(_build_interface(raw))
+        flash(f"Interface {interface['name']} updated successfully!", "success")
         return redirect(url_for("index"))
 
     return render_template(
@@ -504,8 +421,12 @@ def edit_interface(interface_name):
 
 @app.route("/delete_interface/<path:interface_name>")
 def delete_interface(interface_name):
-    interfaces_data[:] = [i for i in interfaces_data if i["name"] != interface_name]
-    flash(f"Interface {interface_name} deleted successfully!", "success")
+    interface = next((i for i in interfaces_data if i["name"] == interface_name), None)
+    if interface:
+        interfaces_data.remove(interface)
+        flash(f"Interface {interface_name} deleted successfully!", "success")
+    else:
+        flash("Interface not found.", "error")
     return redirect(url_for("index"))
 
 
@@ -627,63 +548,74 @@ def duplicate_static_route(route_idx):
     return redirect(url_for("edit_static_route", route_idx=new_idx))
 
 
+def _read_port_channel_form(form):
+    return {
+        "id": form.get("pc_id", "").strip(),
+        "description": form.get("description", "").strip(),
+        "lacp_mode": form.get("lacp_mode", "active").strip(),
+        "member_interfaces": [
+            m.strip() for m in form.get("member_interfaces", "").split(",") if m.strip()
+        ],
+        "switchport_mode": form.get("switchport_mode", "").strip(),
+        "access_vlan": form.get("access_vlan", "").strip(),
+        "allowed_vlans": form.get("allowed_vlans", "").strip(),
+        "shutdown": "shutdown" in form,
+    }
+
+
+def _validate_port_channel(raw, check_id=True):
+    errors = []
+    if check_id:
+        try:
+            pc_id = int(raw["id"])
+            if not (1 <= pc_id <= 999):
+                errors.append("Port-channel ID must be between 1 and 999.")
+            elif any(p["id"] == pc_id for p in port_channels_data):
+                errors.append("Port-channel ID already exists.")
+        except ValueError:
+            errors.append("Port-channel ID is required and must be a number.")
+    if raw["description"] and not is_safe_text(raw["description"]):
+        errors.append("Description cannot contain control characters.")
+    members = raw["member_interfaces"]
+    if not members:
+        errors.append("At least one member interface is required.")
+    elif any(not is_safe_text(m) for m in members):
+        errors.append("Member interface names cannot contain control characters.")
+    elif len(members) != len(set(members)):
+        errors.append("Duplicate member interfaces are not allowed.")
+    if raw["switchport_mode"] not in ["access", "trunk"]:
+        errors.append("Mode must be 'access' or 'trunk'.")
+    if raw["lacp_mode"] not in ["active", "passive", "on"]:
+        errors.append("Invalid LACP mode.")
+    if raw["switchport_mode"] == "access" and raw["access_vlan"] and not is_valid_vlan_id(raw["access_vlan"]):
+        errors.append("Invalid access VLAN ID.")
+    if raw["switchport_mode"] == "trunk" and raw["allowed_vlans"] and not is_valid_vlan_list(raw["allowed_vlans"]):
+        errors.append("Invalid allowed VLANs format.")
+    return errors
+
+
+def _build_port_channel(raw):
+    return {
+        "description": raw["description"] or None,
+        "lacp_mode": raw["lacp_mode"],
+        "member_interfaces": raw["member_interfaces"],
+        "switchport_mode": raw["switchport_mode"],
+        "access_vlan": int(raw["access_vlan"]) if raw["access_vlan"] else None,
+        "allowed_vlans": raw["allowed_vlans"] or None,
+        "shutdown": raw["shutdown"],
+    }
+
+
 @app.route("/add_port_channel", methods=["GET", "POST"])
 def add_port_channel():
     if request.method == "POST":
-        pc_id_raw = request.form.get("pc_id", "").strip()
-        description = request.form.get("description", "").strip()
-        lacp_mode = request.form.get("lacp_mode", "active").strip()
-        member_interfaces_raw = request.form.get("member_interfaces", "").strip()
-        switchport_mode = request.form.get("switchport_mode", "").strip()
-        access_vlan = request.form.get("access_vlan", "").strip()
-        allowed_vlans = request.form.get("allowed_vlans", "").strip()
-        shutdown = "shutdown" in request.form
-        errors = []
-        pc_id = None
-        if not pc_id_raw:
-            errors.append("Port-channel ID is required.")
-        else:
-            try:
-                pc_id = int(pc_id_raw)
-                if not (1 <= pc_id <= 999):
-                    errors.append("Port-channel ID must be between 1 and 999.")
-            except ValueError:
-                errors.append("Invalid Port-channel ID.")
-        if pc_id and any(p["id"] == pc_id for p in port_channels_data):
-            errors.append("Port-channel ID already exists.")
-        if description and not is_safe_text(description):
-            errors.append("Description cannot contain control characters.")
-        if not member_interfaces_raw:
-            errors.append("At least one member interface is required.")
-        else:
-            members = [m.strip() for m in member_interfaces_raw.split(",") if m.strip()]
-            if not members:
-                errors.append("At least one member interface is required.")
-            elif any(not is_safe_text(m) for m in members):
-                errors.append("Member interface names cannot contain control characters.")
-        if not switchport_mode or switchport_mode not in ["access", "trunk"]:
-            errors.append("Mode must be 'access' or 'trunk'.")
-        if lacp_mode not in ["active", "passive", "on"]:
-            errors.append("Invalid LACP mode.")
-        if switchport_mode == "access" and access_vlan and not is_valid_vlan_id(access_vlan):
-            errors.append("Invalid access VLAN ID.")
-        if switchport_mode == "trunk" and allowed_vlans and not is_valid_vlan_list(allowed_vlans):
-            errors.append("Invalid allowed VLANs format.")
+        raw = _read_port_channel_form(request.form)
+        errors = _validate_port_channel(raw)
         if errors:
-            for error in errors:
-                flash(error, "error")
-            return render_template("port_channel_form.html", vlans=vlans_data)
-        members = [m.strip() for m in member_interfaces_raw.split(",") if m.strip()]
-        port_channels_data.append({
-            "id": pc_id,
-            "description": description if description else None,
-            "lacp_mode": lacp_mode,
-            "member_interfaces": members,
-            "switchport_mode": switchport_mode,
-            "access_vlan": int(access_vlan) if access_vlan else None,
-            "allowed_vlans": allowed_vlans if allowed_vlans else None,
-            "shutdown": shutdown,
-        })
+            _flash_errors(errors)
+            return render_template("port_channel_form.html", pc=raw, vlans=vlans_data)
+        pc_id = int(raw["id"])
+        port_channels_data.append({"id": pc_id, **_build_port_channel(raw)})
         flash(f"Port-channel {pc_id} added successfully!", "success")
         return redirect(url_for("index"))
     return render_template("port_channel_form.html", vlans=vlans_data)
@@ -696,46 +628,13 @@ def edit_port_channel(pc_id):
         flash("Port-channel not found.", "error")
         return redirect(url_for("index"))
     if request.method == "POST":
-        description = request.form.get("description", "").strip()
-        lacp_mode = request.form.get("lacp_mode", "active").strip()
-        member_interfaces_raw = request.form.get("member_interfaces", "").strip()
-        switchport_mode = request.form.get("switchport_mode", "").strip()
-        access_vlan = request.form.get("access_vlan", "").strip()
-        allowed_vlans = request.form.get("allowed_vlans", "").strip()
-        shutdown = "shutdown" in request.form
-        errors = []
-        if description and not is_safe_text(description):
-            errors.append("Description cannot contain control characters.")
-        if not member_interfaces_raw:
-            errors.append("At least one member interface is required.")
-        else:
-            members = [m.strip() for m in member_interfaces_raw.split(",") if m.strip()]
-            if not members:
-                errors.append("At least one member interface is required.")
-            elif any(not is_safe_text(m) for m in members):
-                errors.append("Member interface names cannot contain control characters.")
-        if not switchport_mode or switchport_mode not in ["access", "trunk"]:
-            errors.append("Mode must be 'access' or 'trunk'.")
-        if lacp_mode not in ["active", "passive", "on"]:
-            errors.append("Invalid LACP mode.")
-        if switchport_mode == "access" and access_vlan and not is_valid_vlan_id(access_vlan):
-            errors.append("Invalid access VLAN ID.")
-        if switchport_mode == "trunk" and allowed_vlans and not is_valid_vlan_list(allowed_vlans):
-            errors.append("Invalid allowed VLANs format.")
+        raw = _read_port_channel_form(request.form)
+        raw["id"] = pc_id
+        errors = _validate_port_channel(raw, check_id=False)
         if errors:
-            for error in errors:
-                flash(error, "error")
-            return render_template("port_channel_form.html", pc=pc, vlans=vlans_data, edit_mode=True)
-        members = [m.strip() for m in member_interfaces_raw.split(",") if m.strip()]
-        pc.update({
-            "description": description if description else None,
-            "lacp_mode": lacp_mode,
-            "member_interfaces": members,
-            "switchport_mode": switchport_mode,
-            "access_vlan": int(access_vlan) if access_vlan else None,
-            "allowed_vlans": allowed_vlans if allowed_vlans else None,
-            "shutdown": shutdown,
-        })
+            _flash_errors(errors)
+            return render_template("port_channel_form.html", pc=raw, vlans=vlans_data, edit_mode=True)
+        pc.update(_build_port_channel(raw))
         flash(f"Port-channel {pc_id} updated successfully!", "success")
         return redirect(url_for("index"))
     return render_template("port_channel_form.html", pc=pc, vlans=vlans_data, edit_mode=True)
@@ -743,12 +642,23 @@ def edit_port_channel(pc_id):
 
 @app.route("/delete_port_channel/<int:pc_id>")
 def delete_port_channel(pc_id):
-    port_channels_data[:] = [p for p in port_channels_data if p["id"] != pc_id]
-    flash(f"Port-channel {pc_id} deleted.", "success")
+    pc = next((p for p in port_channels_data if p["id"] == pc_id), None)
+    if pc:
+        port_channels_data.remove(pc)
+        flash(f"Port-channel {pc_id} deleted.", "success")
+    else:
+        flash("Port-channel not found.", "error")
     return redirect(url_for("index"))
 
 
-def _parse_acl_entries(form):
+def _parse_int(raw):
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _parse_acl_entries(form, acl_type):
     entries = []
     i = 0
     while f"entry_action_{i}" in form:
@@ -757,32 +667,87 @@ def _parse_acl_entries(form):
             i += 1
             continue
         sequence_raw = form.get(f"entry_sequence_{i}", "").strip()
-        sequence = int(sequence_raw) if sequence_raw.isdigit() else None
+        sequence = _parse_int(sequence_raw) if sequence_raw else None
         source_prefix_raw = form.get(f"entry_source_prefix_{i}", "").strip()
         dest_prefix_raw = form.get(f"entry_dest_prefix_{i}", "").strip()
-        entries.append({
-            "sequence": sequence,
+        entry = {
+            "sequence": sequence if sequence is not None else (sequence_raw or None),
             "action": action,
             "protocol": form.get(f"entry_protocol_{i}", "ip").strip() or "ip",
             "source_type": form.get(f"entry_source_type_{i}", "any").strip(),
             "source": form.get(f"entry_source_{i}", "").strip() or None,
-            "source_prefix": int(source_prefix_raw) if source_prefix_raw.isdigit() else None,
+            "source_prefix": _parse_int(source_prefix_raw) if source_prefix_raw else None,
             "dest_type": form.get(f"entry_dest_type_{i}", "any").strip(),
             "dest": form.get(f"entry_dest_{i}", "").strip() or None,
-            "dest_prefix": int(dest_prefix_raw) if dest_prefix_raw.isdigit() else None,
+            "dest_prefix": _parse_int(dest_prefix_raw) if dest_prefix_raw else None,
             "remark": form.get(f"entry_remark_{i}", "").strip() or None,
-        })
+        }
+        if entry["source_type"] == "any":
+            entry["source"] = None
+        if entry["source_type"] != "network":
+            entry["source_prefix"] = None
+        if acl_type == "standard":
+            entry.update({"protocol": "ip", "dest_type": "any", "dest": None, "dest_prefix": None})
+        else:
+            if entry["dest_type"] == "any":
+                entry["dest"] = None
+            if entry["dest_type"] != "network":
+                entry["dest_prefix"] = None
+        entries.append(entry)
         i += 1
     return entries
 
 
-def _validate_acl_form(form, existing_idx=None):
-    errors = []
-    name = form.get("name", "").strip()
+def _read_acl_form(form):
     acl_type = form.get("type", "").strip()
-    description = form.get("description", "").strip()
     apply_interface = form.get("apply_interface", "").strip()
-    apply_direction = form.get("apply_direction", "").strip()
+    apply_direction = form.get("apply_direction", "inbound").strip()
+    return {
+        "name": form.get("name", "").strip(),
+        "type": acl_type,
+        "description": form.get("description", "").strip() or None,
+        "apply_interface": apply_interface or None,
+        "apply_direction": apply_direction if apply_interface else None,
+        "entries": _parse_acl_entries(form, acl_type),
+    }
+
+
+def acl_description_seq(acl):
+    sequenced = [e for e in acl["entries"] if isinstance(e["sequence"], int)]
+    if not acl["description"] or not sequenced:
+        return None
+    first = min(sequenced, key=lambda e: e["sequence"])
+    return first["sequence"] - (2 if first["remark"] else 1)
+
+
+config_env.globals["acl_description_seq"] = acl_description_seq
+
+
+def _validate_remark_sequences(acl):
+    errors = []
+    used = {e["sequence"] for e in acl["entries"]}
+    for e in acl["entries"]:
+        if not e["remark"]:
+            continue
+        remark_seq = e["sequence"] - 1
+        if remark_seq < 1 or remark_seq in used:
+            errors.append(
+                f"Entry with sequence {e['sequence']}: its remark needs the free sequence "
+                f"{remark_seq} (NX-OS numbers remarks). Leave a gap before this entry."
+            )
+        used.add(remark_seq)
+    description_seq = acl_description_seq(acl)
+    if description_seq is not None and (description_seq < 1 or description_seq in used):
+        errors.append(
+            f"ACL description needs the free sequence {description_seq} before the first entry "
+            "(NX-OS numbers remarks). Increase the first sequence number."
+        )
+    return errors
+
+
+def _validate_acl(acl, current_name=None):
+    errors = []
+    name = acl["name"]
 
     if not name:
         errors.append("ACL name is required.")
@@ -790,28 +755,33 @@ def _validate_acl_form(form, existing_idx=None):
         errors.append("ACL name cannot contain spaces.")
     elif not is_safe_text(name):
         errors.append("ACL name cannot contain control characters.")
-    if acl_type not in ["standard", "extended"]:
+    elif name != current_name and _find_acl(name):
+        errors.append(f"ACL name '{name}' already exists.")
+    if acl["type"] not in ["standard", "extended"]:
         errors.append("ACL type must be 'standard' or 'extended'.")
-    if description and not is_safe_text(description):
+    if acl["description"] and not is_safe_text(acl["description"]):
         errors.append("ACL description cannot contain control characters.")
-    if apply_interface and not is_safe_text(apply_interface):
+    if acl["apply_interface"] and not is_safe_text(acl["apply_interface"]):
         errors.append("Apply interface cannot contain control characters.")
-    if apply_direction and apply_direction not in ["inbound", "outbound"]:
+    if acl["apply_direction"] and acl["apply_direction"] not in ["inbound", "outbound"]:
         errors.append("Direction must be 'inbound' or 'outbound'.")
 
-    entries = _parse_acl_entries(form)
+    entries = acl["entries"]
     if not entries:
         errors.append("At least one ACL entry is required.")
-    if entries:
+    else:
+        if any(isinstance(e["sequence"], str) for e in entries):
+            errors.append("Sequence numbers must be whole numbers.")
         has_seq = [e["sequence"] is not None for e in entries]
         if any(has_seq) and not all(has_seq):
             errors.append("Sequence numbers must be defined for all entries or for none.")
-        seq_values = [e["sequence"] for e in entries if e["sequence"] is not None]
+        seq_values = [e["sequence"] for e in entries if isinstance(e["sequence"], int)]
         if len(seq_values) != len(set(seq_values)):
             errors.append("Duplicate sequence numbers are not allowed.")
-        invalid_seqs = [e["sequence"] for e in entries if e["sequence"] is not None and not (1 <= e["sequence"] <= 4294967295)]
-        if invalid_seqs:
+        if any(not (1 <= s <= 4294967295) for s in seq_values):
             errors.append("Sequence numbers must be between 1 and 4294967295.")
+        elif seq_values and len(seq_values) == len(entries) == len(set(seq_values)):
+            errors.extend(_validate_remark_sequences(acl))
         entry_signatures = [
             (e["action"], e["protocol"], e["source_type"], e["source"], e["source_prefix"],
              e["dest_type"], e["dest"], e["dest_prefix"])
@@ -827,111 +797,87 @@ def _validate_acl_form(form, existing_idx=None):
         if entry["source_type"] == "network":
             if not entry["source"] or not is_valid_ip(entry["source"]):
                 errors.append(f"Entry {i+1}: invalid source network address.")
-            if entry["source_prefix"] is None or not is_valid_prefix(entry["source_prefix"]):
+            if not is_valid_prefix(entry["source_prefix"]):
                 errors.append(f"Entry {i+1}: invalid source prefix length.")
         elif entry["source_type"] == "host":
             if not entry["source"] or not is_valid_ip(entry["source"]):
                 errors.append(f"Entry {i+1}: invalid source host address.")
-        if acl_type == "extended":
+        if acl["type"] == "extended":
             if entry["dest_type"] == "network":
                 if not entry["dest"] or not is_valid_ip(entry["dest"]):
                     errors.append(f"Entry {i+1}: invalid destination network address.")
-                if entry["dest_prefix"] is None or not is_valid_prefix(entry["dest_prefix"]):
+                if not is_valid_prefix(entry["dest_prefix"]):
                     errors.append(f"Entry {i+1}: invalid destination prefix length.")
             elif entry["dest_type"] == "host":
                 if not entry["dest"] or not is_valid_ip(entry["dest"]):
                     errors.append(f"Entry {i+1}: invalid destination host address.")
-    return errors, name, acl_type, entries
+    return errors
+
+
+def _find_acl(name):
+    return next((a for a in acls_data if a["name"] == name), None)
 
 
 @app.route("/add_acl", methods=["GET", "POST"])
 def add_acl():
     if request.method == "POST":
-        errors, name, acl_type, entries = _validate_acl_form(request.form)
+        acl = _read_acl_form(request.form)
+        errors = _validate_acl(acl)
         if errors:
-            for error in errors:
-                flash(error, "error")
-            temp_acl = {
-                "name": name,
-                "type": acl_type,
-                "description": request.form.get("description", "").strip(),
-                "apply_interface": request.form.get("apply_interface", "").strip() or None,
-                "apply_direction": request.form.get("apply_direction", "inbound"),
-                "entries": entries,
-            }
-            return render_template("acl_form.html", acl=temp_acl)
-        description = request.form.get("description", "").strip()
-        apply_interface = request.form.get("apply_interface", "").strip()
-        apply_direction = request.form.get("apply_direction", "inbound").strip()
-        acls_data.append({
-            "name": name,
-            "type": acl_type,
-            "description": description if description else None,
-            "apply_interface": apply_interface if apply_interface else None,
-            "apply_direction": apply_direction if apply_interface else None,
-            "entries": entries,
-        })
-        flash(f"ACL '{name}' added successfully!", "success")
+            _flash_errors(errors)
+            return render_template("acl_form.html", acl=acl)
+        acls_data.append(acl)
+        flash(f"ACL '{acl['name']}' added successfully!", "success")
         return redirect(url_for("index"))
     return render_template("acl_form.html")
 
 
-@app.route("/edit_acl/<int:idx>", methods=["GET", "POST"])
-def edit_acl(idx):
-    if idx < 0 or idx >= len(acls_data):
+@app.route("/edit_acl/<path:name>", methods=["GET", "POST"])
+def edit_acl(name):
+    acl = _find_acl(name)
+    if not acl:
         flash("ACL not found.", "error")
         return redirect(url_for("index"))
-    acl = acls_data[idx]
     if request.method == "POST":
-        errors, name, acl_type, entries = _validate_acl_form(request.form, existing_idx=idx)
+        new_acl = _read_acl_form(request.form)
+        errors = _validate_acl(new_acl, current_name=name)
         if errors:
-            for error in errors:
-                flash(error, "error")
-            temp_acl = {
-                "name": name,
-                "type": acl_type,
-                "description": request.form.get("description", "").strip(),
-                "apply_interface": request.form.get("apply_interface", "").strip() or None,
-                "apply_direction": request.form.get("apply_direction", "inbound"),
-                "entries": entries,
-            }
-            return render_template("acl_form.html", acl=temp_acl, idx=idx, edit_mode=True)
-        description = request.form.get("description", "").strip()
-        apply_interface = request.form.get("apply_interface", "").strip()
-        apply_direction = request.form.get("apply_direction", "inbound").strip()
-        acl.update({
-            "name": name,
-            "type": acl_type,
-            "description": description if description else None,
-            "apply_interface": apply_interface if apply_interface else None,
-            "apply_direction": apply_direction if apply_interface else None,
-            "entries": entries,
-        })
-        flash(f"ACL '{name}' updated successfully!", "success")
+            _flash_errors(errors)
+            return render_template("acl_form.html", acl=new_acl, edit_mode=True)
+        acl.update(new_acl)
+        flash(f"ACL '{acl['name']}' updated successfully!", "success")
         return redirect(url_for("index"))
-    return render_template("acl_form.html", acl=acl, idx=idx, edit_mode=True)
+    return render_template("acl_form.html", acl=acl, edit_mode=True)
 
 
-@app.route("/delete_acl/<int:idx>")
-def delete_acl(idx):
-    if 0 <= idx < len(acls_data):
-        name = acls_data[idx]["name"]
-        acls_data.pop(idx)
+@app.route("/delete_acl/<path:name>", methods=["POST"])
+def delete_acl(name):
+    acl = _find_acl(name)
+    if acl:
+        acls_data.remove(acl)
         flash(f"ACL '{name}' deleted.", "success")
+    else:
+        flash("ACL not found.", "error")
     return redirect(url_for("index"))
 
 
-@app.route("/duplicate_acl/<int:idx>")
-def duplicate_acl(idx):
-    if idx < 0 or idx >= len(acls_data):
+@app.route("/duplicate_acl/<path:name>", methods=["POST"])
+def duplicate_acl(name):
+    acl = _find_acl(name)
+    if not acl:
         flash("ACL not found.", "error")
         return redirect(url_for("index"))
-    new_acl = copy.deepcopy(acls_data[idx])
-    new_acl["name"] = new_acl["name"] + "-copy"
+    new_acl = copy.deepcopy(acl)
+    existing_names = {a["name"] for a in acls_data}
+    new_name = name + "-copy"
+    counter = 1
+    while new_name in existing_names:
+        new_name = f"{name}-copy{counter}"
+        counter += 1
+    new_acl["name"] = new_name
     acls_data.append(new_acl)
-    new_idx = len(acls_data) - 1
-    flash(f"ACL duplicated.", "success")
-    return redirect(url_for("edit_acl", idx=new_idx))
+    flash(f"ACL '{name}' duplicated as '{new_name}'.", "success")
+    return redirect(url_for("edit_acl", name=new_name))
 
 
 @app.route("/update_config", methods=["POST"])
@@ -947,8 +893,11 @@ def update_config():
 
     if not hostname:
         errors.append("Hostname is required.")
-    elif not is_safe_text(hostname):
-        errors.append("Hostname cannot contain control characters.")
+    elif not is_valid_device_hostname(hostname):
+        errors.append(
+            "Invalid hostname. Use up to 63 letters, numbers, '-', '_' or '.', "
+            "starting with a letter or number, without spaces."
+        )
 
     if snmp_community and not is_valid_snmp_community(snmp_community):
         errors.append("SNMP community must not contain spaces or quotes.")
@@ -975,9 +924,7 @@ def update_config():
     config_data["ntp_server"] = ntp_server
     config_data["syslog_server"] = syslog_server
     config_data["dns_server"] = dns_server
-
-    if gateway:
-        config_data["default_route"]["gateway"] = gateway
+    config_data["default_route"]["gateway"] = gateway
 
     flash("Configuration updated successfully!", "success")
     return redirect(url_for("index"))
@@ -1016,7 +963,7 @@ def generate_config(platform):
         response = make_response(config_output)
         response.headers["Content-Type"] = "text/plain"
         response.headers["Content-Disposition"] = (
-            f"attachment; filename={config_data['hostname']}_{platform}_config.txt"
+            f'attachment; filename="{config_data["hostname"]}_{platform}_config.txt"'
         )
 
         return response

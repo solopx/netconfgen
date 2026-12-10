@@ -2,14 +2,14 @@ sysname {{ hostname }}
 {% if snmp_community %}
 snmp-agent community read {{ snmp_community }}
 {% endif %}
+{% if dns_server %}
+dns server {{ dns_server }}
+{% endif %}
 {% if ntp_server %}
 ntp-service unicast-server {{ ntp_server }}
 {% endif %}
 {% if syslog_server %}
 info-center loghost {{ syslog_server }}
-{% endif %}
-{% if dns_server %}
-dns server {{ dns_server }}
 {% endif %}
 
 {# VLAN Configuration #}
@@ -17,13 +17,15 @@ dns server {{ dns_server }}
 vlan {{ vlan.id }}
   name "{{ vlan.name }}"
 !
-{% if vlan.ip_address and vlan.prefix_length %}
+{% if (vlan.ip_address and vlan.prefix_length) or vlan.no_ip_address %}
 interface Vlan-interface{{ vlan.id }}
 {% if vlan.description %}
   description {{ vlan.description }}
 {% endif %}
+{% if vlan.no_ip_address %}
+  undo ip address
+{% else %}
   ip address {{ vlan.ip_address }} {{ vlan.prefix_length | ip_prefix_to_netmask }}
-{% if vlan.helper_addresses %}
 {% for helper in vlan.helper_addresses %}
   ip helper-address {{ helper }}
 {% endfor %}
@@ -39,7 +41,7 @@ interface Vlan-interface{{ vlan.id }}
 
 {# Physical Interface Configuration #}
 {% for interface in interfaces %}
-{% if '-' in interface.name %}
+{% if interface.name is interface_range %}
 interface range {{ interface.name }}
 {% else %}
 interface {{ interface.name }}
@@ -51,11 +53,13 @@ interface {{ interface.name }}
 {% if interface.mode == 'access' %}
 {% if interface.voice_vlan is defined and interface.voice_vlan %}
   port link-type hybrid
+{% if interface.access_vlan %}
   undo port hybrid vlan 1
   port hybrid vlan {{ interface.access_vlan }} untagged
   port hybrid pvid vlan {{ interface.access_vlan }}
+{% endif %}
   voice vlan {{ interface.voice_vlan }} enable
-{% else %}
+{% elif interface.access_vlan %}
   port access vlan {{ interface.access_vlan }}
 {% endif %}
 {% if interface.portfast is defined and interface.portfast %}
@@ -66,7 +70,7 @@ interface {{ interface.name }}
 {% endif %}
 {% elif interface.mode == 'trunk' %}
   port link-type trunk
-  port trunk permit vlan {{ interface.allowed_vlans }}
+  port trunk permit vlan {{ interface.allowed_vlans or 'all' }}
 {% endif %}
 {% if interface.shutdown is defined and interface.shutdown %}
   shutdown
@@ -85,9 +89,9 @@ interface Bridge-Aggregation {{ pc.id }}
   port link-mode bridge
 {% if pc.switchport_mode == 'access' and pc.access_vlan %}
   port access vlan {{ pc.access_vlan }}
-{% elif pc.switchport_mode == 'trunk' and pc.allowed_vlans %}
+{% elif pc.switchport_mode == 'trunk' %}
   port link-type trunk
-  port trunk permit vlan {{ pc.allowed_vlans }}
+  port trunk permit vlan {{ pc.allowed_vlans or 'all' }}
 {% endif %}
 {% if pc.lacp_mode != 'on' %}
   link-aggregation mode dynamic

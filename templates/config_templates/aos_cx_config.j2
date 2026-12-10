@@ -2,14 +2,14 @@ hostname {{ hostname }}
 {% if snmp_community %}
 snmp-server community {{ snmp_community }}
 {% endif %}
+{% if dns_server %}
+ip dns server-address {{ dns_server }}
+{% endif %}
 {% if ntp_server %}
 ntp server {{ ntp_server }}
 {% endif %}
 {% if syslog_server %}
 logging {{ syslog_server }}
-{% endif %}
-{% if dns_server %}
-ip dns server-address {{ dns_server }}
 {% endif %}
 
 {# VLAN Configuration #}
@@ -17,11 +17,11 @@ ip dns server-address {{ dns_server }}
 vlan {{ vlan.id }}
     name "{{ vlan.name }}"
 !
-{% if vlan.ip_address and vlan.prefix_length %}
+{% if (vlan.ip_address and vlan.prefix_length) or vlan.no_ip_address %}
 interface vlan {{ vlan.id }}
     description "{{ vlan.description or vlan.name }}"
+    {% if not vlan.no_ip_address %}
     ip address {{ vlan.ip_address }}/{{ vlan.prefix_length }}
-    {% if vlan.helper_addresses %}
     {% for helper in vlan.helper_addresses %}
     ip helper-address {{ helper }}
     {% endfor %}
@@ -38,10 +38,11 @@ interface vlan {{ vlan.id }}
 {# Interface Configuration #}
 {% for interface in interfaces %}
 {% set name = interface.name %}
-{% if '-' in name and '/' in name and name.split('-')[1]|list|length < 5 %}
-{% set parts = name.split('-') %}
-{% set prefix = parts[0].rsplit('/', 1)[0] %}
-interface {{ parts[0] }}-{{ prefix }}/{{ parts[1] }}
+{% if '/' in name and name is interface_range %}
+{% set parts = name.rsplit('-', 1) %}
+{% set start = parts[0].strip() %}
+{% set prefix = start.rsplit('/', 1)[0] %}
+interface {{ start }}-{{ prefix }}/{{ parts[1].strip() }}
 {% else %}
 interface {{ name }}
 {% endif %}
@@ -56,7 +57,9 @@ interface {{ name }}
 {% else %}
     no routing
     {% if interface.mode == 'access' %}
+    {% if interface.access_vlan %}
     vlan access {{ interface.access_vlan }}
+    {% endif %}
     {% if interface.voice_vlan %}
     vlan voice {{ interface.voice_vlan }}
     {% endif %}
